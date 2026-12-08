@@ -12,7 +12,7 @@ allowed-tools:
 
 # PR Patrol — Review + Vault Capture
 
-Review open (non-draft) PRs, walk me through them one at a time in a question wizard (approve, approve with light comments, or go through each comment to post or ignore), submit only what I confirm on the final summary, and save each review to the Obsidian vault.
+Review open (non-draft) PRs, walk me through them one at a time in a question wizard (approve, approve with light comments, or go through each comment to post or ignore), submit each PR as soon as I confirm its own summary, and save each review to the Obsidian vault.
 
 ## Steps 1–4: Run the prep script
 
@@ -23,7 +23,7 @@ Run the prep script once per repo, all at the same time, each from its repo dir.
 ```bash
 for r in responsibid-server responsibid-php subscriptions terraform-infra crewcal; do
   rm -f <scratchpad>/patrol-prep-$r.json <scratchpad>/patrol-prep-$r.err
-  (cd ~/projects/$r 2> <scratchpad>/patrol-prep-$r.err && python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.3/scripts/patrol_prep.py > <scratchpad>/patrol-prep-$r.json 2> <scratchpad>/patrol-prep-$r.err) &
+  (cd ~/projects/$r 2> <scratchpad>/patrol-prep-$r.err && python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.4/scripts/patrol_prep.py > <scratchpad>/patrol-prep-$r.json 2> <scratchpad>/patrol-prep-$r.err) &
 done; wait
 ```
 
@@ -132,18 +132,18 @@ Review ONLY for the criteria in 5c and 5d:
 
 ## Step 6: Decide each PR with me, one at a time
 
-Run the wizard as reviews come in. When a review agent returns, take me through that PR (6b–6c) straight away. Don't wait for the other agents.
+Run the wizard as reviews come in. When a review agent returns, take me through that PR (6b–6d) straight away, ending with its own submit. Don't wait for the other agents.
 
 Before a returned review enters the wizard, compare the head SHA it says it reviewed with the entry's `head_sha`. This is one string comparison, not a code re-check. On a mismatch (or no SHA), re-launch that agent once with the SHA restated. If the second report still doesn't match, show the PR as "Needs review" with the reason `stale read: reviewed <sha>, head <head_sha>`, with options **Leave** or **Review it myself later**, and never post its drafts.
 
 The agent's drafts are the wizard's content. Present them as returned. **Do not re-check the code, re-run `git`/`gh`, or redraft between questions**: the agent already verified each concern, and every extra step is time I spend waiting. Only touch a draft to fix wording that breaks a 6a rule, without any tool calls.
 
-- After I finish a PR, move on to the next PR whose review has already returned. Take PRs that other reviewers have already approved (`other_reviewers.approved_by`) first, since they can merge soonest; otherwise in the order they finished.
+- Once 6d records or submits a PR and its vault note (Step 7) is written, move on to the next PR whose review has already returned. Take PRs that other reviewers have already approved (`other_reviewers.approved_by`) first, since they can merge soonest; otherwise in the order they finished.
 - If none is ready, say which reviews are still running and wait for the next one to return.
 - If a review returns while I'm still answering questions about another PR, queue it. Never interrupt a PR halfway through.
 - An agent that fails or returns nothing still gets its turn: show the PR with verdict "Needs review" and the reason, with options **Leave** or **Review it myself later**.
 
-Show the final summary and submit step (6d) only after every PR has been decided. The wizard only collects my decisions. **Nothing is approved or posted until I choose Submit in 6d.**
+Each PR is submitted on its own: show its summary and submit step (6d) as soon as I have decided that PR, and post it before moving on. **Nothing is approved or posted on a PR until I choose Submit for that PR in 6d.**
 
 Give each PR a verdict from its review:
 
@@ -240,25 +240,27 @@ After the last comment:
 - If at least one comment is set to Post, the PR outcome is **comment, no approval**. Never approve a PR that I sent through review with blocking comments.
 - If every comment is set to Ignore, ask one more question for the PR: **Leave without approval** (Recommended) or **Approve**.
 
-### 6d. Final summary and submit
+### 6d. Per-PR summary and submit
 
-After the last PR, show a summary table with one row per PR: `<repo dir name>#<number>`, title, decision (approve / approve + N light comments / N comments, no approval / leave / skip), and the `path:line` of each comment to post. Then ask one `AskUserQuestion`:
+Right after I decide a PR (6b, or 6c when I proceeded to review), show its summary: `<repo dir name>#<number>`, title, decision (approve / approve + N light comments / N comments, no approval / leave / skip / review myself later), and the `path:line` of each comment to post. A PR decided as leave, skip or review myself later has nothing to post: record it and move on without asking, and it cannot be reopened in this run. The `environment.ts` infra reminder (Global Rules) is still posted for it. Otherwise ask one `AskUserQuestion` for that PR:
 
-- **Submit**: carry out every decision (6e), then report each PR's result with the review or comment URL.
-- **Change a PR**: ask which PR, run 6b–6c again for it, then show the summary again.
-- **Cancel**: post nothing and approve nothing.
+- **Submit**: carry out this PR's decision (6e) now, then report its result with the review or comment URL.
+- **Change**: run 6b–6c again for this PR, then show its summary again.
+- **Cancel**: post nothing and approve nothing on this PR.
+
+Reviews that return while a PR is being submitted wait in the queue (Step 6). After the last PR, 7g prints the results for the whole run, repeating everything left for me to act on, since the per-PR reports have scrolled away.
 
 ### 6e. Posting on Submit
 
-Run every command in this step from the PR's repo dir (`cd <repo dir> && ...`): `gh` resolves `{owner}/{repo}` and `git` resolves `refs/patrol/<number>` from the current folder, so a command run elsewhere acts on the wrong repo. For each PR, first run the gate, which reads the PR fresh:
+Run every command in this step from the PR's repo dir (`cd <repo dir> && ...`): `gh` resolves `{owner}/{repo}` and `git` resolves `refs/patrol/<number>` from the current folder, so a command run elsewhere acts on the wrong repo. For the PR being submitted, first run the gate, which reads the PR fresh:
 
 ```bash
-python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.3/scripts/patrol_prep.py --gate <number> "$(git rev-parse refs/patrol/<number>)"
+python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.4/scripts/patrol_prep.py --gate <number> "$(git rev-parse refs/patrol/<number>)"
 ```
 
 - If the gate exits non-zero or prints no JSON, or `state` is `UNKNOWN` (`hold` says why), post nothing and approve nothing for that PR, and list it as "gate failed" with the reason and its drafts, so I can submit it by hand.
 - If `state` is merged or closed, post nothing, and list it in the result as "merged before submit" along with any blocking drafts it lost, so I can raise them as a follow-up.
-- Otherwise post its comments. Then, when the decision was to approve, approve only if `approve` is true. If it is false, do not approve: list the PR as "approval held" with each `hold` reason. A moved head means commits nobody reviewed; the next patrol picks the PR up as a re-review (prep compares my last review's commit with the head). Failing or running checks are not retried by a later patrol when the head stays put, so for those print the command to approve once CI is green, gated again: `cd <repo dir> && python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.3/scripts/patrol_prep.py --gate <number> <reviewed sha> | jq -e .approve && gh pr review <number> --approve`. Never approve past a hold, even if I chose Approve in the wizard.
+- Otherwise post its comments. Then, when the decision was to approve, approve only if `approve` is true. If it is false, do not approve: list the PR as "approval held" with each `hold` reason. A moved head means commits nobody reviewed; the next patrol picks the PR up as a re-review (prep compares my last review's commit with the head). Failing or running checks are not retried by a later patrol when the head stays put, so for those print the command to approve once CI is green, gated again: `cd <repo dir> && python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.4/scripts/patrol_prep.py --gate <number> <reviewed sha> | jq -e .approve && gh pr review <number> --approve`. Never approve past a hold, even if I chose Approve in the wizard.
 
 Build each request with `jq` as shown below and pipe it straight in, one command per PR. Don't build arguments in a shell variable for a loop to expand: the shell is zsh, which doesn't split `$var` into words, so the command breaks silently.
 
@@ -321,7 +323,7 @@ Never put comments in an `APPROVE` or `REQUEST_CHANGES` review. For approve + li
 
 ## Step 7: Capture to Vault
 
-After the 6d submit step, whether I chose Submit or Cancel, write a review note for each reviewed PR to the Obsidian vault. Record what I decided, not only what the review found.
+Write each PR's review note (7a–7e) as soon as its 6d step ends (submitted, cancelled, or recorded without asking), before moving to the next PR, so a run cut short still has a note for every PR it posted on. Run 7f and 7g once, after the last PR. Record what I decided, not only what the review found.
 
 ### 7a. Get today's date
 
@@ -417,7 +419,7 @@ Use `status: approved` when the PR was approved on Submit, with or without light
 A re-review only happens while I have not approved, so posted Nits on a PR I approved, and anything on a PR that merged before the next run, would never get an outcome. Before the summary, for each repo in this run, find its review notes (`repo:` matches) with a concern line that has `call:: posted` or `call:: edited`, a `url::` holding `#discussion_r` (an inline comment; conversation comments have no thread state, so they stay `open` and are not queried), and no `settled::` field. For each such PR, from its repo dir:
 
 ```bash
-cd <repo dir> && python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.3/scripts/patrol_prep.py --outcomes <number>
+cd <repo dir> && python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0.8.4/scripts/patrol_prep.py --outcomes <number>
 ```
 
 - If it exits non-zero, prints no JSON or returns `error`, change nothing for that PR and list it in the summary with the error.
@@ -433,7 +435,7 @@ cd <repo dir> && python3 -I /home/xromp/.claude/plugins/cache/rb-plugins/brain/0
 
 ### 7g. Summary
 
-End with a brief summary of the run:
+End with one summary of the run, which is also its results table:
 
 ```
 ## Patrol Summary
@@ -443,9 +445,15 @@ End with a brief summary of the run:
 - **Reviewed**: X PRs
 - **Approved**: Y (Z with light comments)
 - **Commented, not approved**: C
-- **Approval held** (head moved or CI not green): H
+- **Approval held** (head moved or CI not green): H, each with its hold reasons and, for CI, the gated approve command from 6e
 - **Left or skipped in the wizard**: L
+- **Review myself later** (review failed or stale read): V
+- **Cancelled on Submit**: K
+- **Gate failed**: G, each with the reason and its drafts, to submit by hand
+- **Merged before submit**: B, each with the blocking drafts it lost, to raise as a follow-up
 - **Skipped** (already reviewed): N
 - **Vault notes written**: M (in Reviews/)
 - **Outcomes written** (7f): S (fixed / disputed / dropped / unaddressed), listed one per line
 ```
+
+Below it, one row per PR: `<repo dir name>#<number>`, its decision and its outcome, with the posted review or comment URLs.
