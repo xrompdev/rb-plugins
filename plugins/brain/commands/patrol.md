@@ -180,7 +180,7 @@ Every concern comment, blocking and `Non-blocking:` alike, inline and conversati
 <details>
 <summary>Agent prompt</summary>
 
-```text
+```
 Repo: <owner/name>, PR #<number>, branch <head branch>, reviewed at <short head sha>.
 Location: <path>:<line> (<symbol: function, class or resolver name>).
 Problem: <the concern in one sentence, naming the exact call, query or value>.
@@ -200,7 +200,7 @@ First confirm the problem at Location. If the code there does not show it, chang
 - `branch` is the PR's `headRefName` from `gh pr view <number> -R <owner/name> --json headRefName`. It is a label for the author; the review itself still reads only `refs/patrol/<number>`.
 - When I edit a comment in the wizard (6b or 6c), rewrite its block to match: `Problem`, `Fix` and `Done when` say what the edited comment says.
 - Write each field as plain facts: paths, symbols, values. The teammate voice stays in the comment above the block.
-- Leave a blank line after `<summary>` and before `</details>` so GitHub renders the fenced block inside it.
+- Inside the collapse, the prompt is always a code block: a bare ``` fence (no language tag) around every line from `Repo:` to the last line, so GitHub renders it as code with a copy button. Leave a blank line after `<summary>` and before `</details>`, or GitHub shows the fence as plain text. Keep the fence in every place the block appears, including the wizard `preview` (6b, 6c), the posting heredoc (6e) and the vault note; never abridge it to bare lines.
 
 ### 6b. One question per PR
 
@@ -281,7 +281,11 @@ jq -n --arg sha "$(git rev-parse refs/patrol/<number>)" \
 
 <details>
 <summary>Agent prompt</summary>
-...
+
+```
+Repo: ...
+```
+
 </details>
 PATROL_BODY_1
 )" \
