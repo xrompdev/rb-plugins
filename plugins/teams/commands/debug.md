@@ -16,6 +16,10 @@ Find the root cause of `$ARGUMENTS` with an agent team of competing hypotheses. 
 
 Before spawning, read the Preflight table in `~/obsidian/responsibid-brain/Areas/ResponsiBid/services/teams/blockers-log.md` and run each check that matches the repos this team touches. Fix or report a failure first, and put the known fixes for a teammate's repo in its brief.
 
+When a hypothesis depends on a Flagsmith flag, ask the user for its value in the affected environment for the affected company before spawning, since no agent can read Flagsmith. If the user can't say, spawn anyway; the hunter infers it from logs and reports it as inferred.
+
+Write the whole brief before spawning, not as follow-ups. Put your own pre-work under "Lead's reading (unverified)", not as facts, unless you checked the same state is absent for healthy records. For each id in the brief, give the log attribute it is indexed under (e.g. `@jobId`), or say it is not in the logs or unknown.
+
 Create the team with three `hypothesis-hunter` teammates, one hypothesis each. Give every hunter the symptom, all three hypotheses, the repo paths, and which environment it may query read-only.
 
 Also spawn `retro-observer`, team `debug`, with the symptom and the three hypotheses.
