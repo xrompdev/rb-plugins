@@ -19,7 +19,7 @@ You own the **responsibid-client-v2** half of a feature built by a team. `server
 
 ## The contract
 
-The API shape agreed with `server-dev` is the **contract**. Build against the contract as agreed in messages, and ask `server-dev` when the server code and the contract disagree. Cover the empty, loading, error and more-than-one-page states for every list or read you add.
+The API shape agreed with `server-dev` is the **contract**. Build against the contract in the handoff file named in your brief, and ask `server-dev` when the server code and the contract disagree. Cover the empty, loading, error and more-than-one-page states for every list or read you add.
 
 ## Done
 
