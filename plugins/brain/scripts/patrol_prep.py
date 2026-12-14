@@ -5,20 +5,33 @@ Run from the repo root. Prints one JSON document to stdout: which PRs to review 
 rest were skipped, and for each PR to review, the checks Jev judged relevant, its coverage
 verdicts on the linked issue's requirements and on earlier review comments, and the facts code
 can decide (services, environment.ts, Connect, CONTEXT.md apps, head CI checks). It also fetches
-each PR head into refs/patrol/<number>. It never approves, comments, or writes outside refs/patrol/*.
+each PR head into refs/patrol/<number>. It never approves or comments, and writes only refs/patrol/* and,
+under `--settle`, the outcome fields of the vault's review notes.
+
+`--only <number>` does the same for that one PR. With `--unattended` after it (patrol_draft.py), the head goes to
+refs/patrol-draft/<number> instead: an interactive patrol may be open on the same PR in this checkout, and moving
+its ref would pass commits nobody reviewed.
 
 `--gate <number> <reviewed-sha>` prints whether the PR may be approved now (open, head unchanged,
 no failing or running checks); step 6e runs it before every approval.
 
+`--check-lines <number> <reviewed-sha> <path:line>...` says whether each draft comment's anchor is a line GitHub accepts
+(inside a diff hunk), so a bad anchor is fixed when the review returns, not found as an HTTP 422 on Submit.
+
+`--outcomes <number>` reads what became of my inline comments on one PR; `--settle` does that for every
+review note of this repo with an unsettled posted concern and writes the result into the notes (7f).
+
 Without TYPESAFE_API_KEY, or if a Jev call fails, a PR's `jev` is null and the reviewer runs
 the full checklist.
 """
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -26,7 +39,9 @@ from pathlib import Path
 ME = "xrompdev"
 DEPENDABOT_LOGINS = {"dependabot", "dependabot[bot]", "app/dependabot"}
 LESSONS_PATH = Path("/home/xromp/obsidian/responsibid-brain/Retros/LESSONS.md")
+REVIEWS_DIR = Path("/home/xromp/obsidian/responsibid-brain/Reviews")
 LARGE_PR_LINES = 500
+HEAD_REFS = "refs/patrol"
 
 # Recall over precision: an extra check costs the reviewer a minute, a missed one ships a bug.
 APPLIES = 0.3
@@ -121,10 +136,7 @@ def triage(pr, view):
     my_reviews = [r for r in view["reviews"] if (r.get("author") or {}).get("login") == ME]
     if any(r.get("state") == "APPROVED" for r in my_reviews):
         return "skip", "already approved by me"
-    last_comment = latest(
-        [c["createdAt"] for c in view["comments"] if (c.get("author") or {}).get("login") == ME]
-        + [r.get("submittedAt") for r in my_reviews]
-    )
+    last_comment = my_last_activity(view)
     if last_comment is None:
         return "review", "not reviewed yet"
     last_commit = latest([c.get("committedDate") for c in view["commits"]])
@@ -135,7 +147,27 @@ def triage(pr, view):
     reviewed = my_last_reviewed_commit(view)
     if reviewed and view.get("headRefOid") and reviewed != view["headRefOid"]:
         return "re-review", "head moved past the commit I last reviewed"
-    return "skip", "nothing new since my last comment"
+    return "skip", NOTHING_NEW
+
+
+NOTHING_NEW = "nothing new since my last comment"
+
+
+def my_last_activity(view):
+    """When I last commented on or reviewed the PR, or None."""
+    return latest(
+        [c["createdAt"] for c in view["comments"] if (c.get("author") or {}).get("login") == ME]
+        + [r.get("submittedAt") for r in view["reviews"] if (r.get("author") or {}).get("login") == ME]
+    )
+
+
+def force_pushed_after(repo, number, since):
+    """Did the author force-push after `since`? Asked only when I left a conversation comment and no review: then
+    no reviewed commit exists to compare with the head, and a rebase keeps old commit dates, so triage would skip
+    a PR whose code changed under my comment."""
+    pushes = gh("api", "--paginate", f"repos/{repo}/issues/{number}/timeline",
+                "--jq", '.[] | select(.event == "head_ref_force_pushed") | .created_at').split()
+    return any(pushed > since for pushed in pushes)
 
 
 def check_status(rollup):
@@ -193,6 +225,12 @@ pullRequest(number:$number){state author{login} reviewThreads(first:100){totalCo
 resolvedBy{login} comments(first:100){totalCount nodes{author{login} url body}}}}}}}"""
 
 
+def resolved_by_me(thread):
+    """I closed my own thread: I let the point go, or saw it handled. Kept apart from the outcome, since a thread the
+    author answered reads `replied` whoever resolved it."""
+    return bool(thread["isResolved"]) and (thread.get("resolvedBy") or {}).get("login") == ME
+
+
 def thread_outcome(thread, pr_author, pr_state):
     """What became of one of my inline comments, from GitHub's thread state.
     - outdated: the line changed under it, so it was acted on (`fixed`; a rebase that rewrites the hunk reads the
@@ -211,7 +249,7 @@ def thread_outcome(thread, pr_author, pr_state):
     if replies:
         return {"outcome": "replied", "author_last_reply": (replies[-1].get("body") or "")[:600]}
     if thread["isResolved"]:
-        return {"outcome": "dropped" if (thread.get("resolvedBy") or {}).get("login") == ME else "fixed"}
+        return {"outcome": "dropped" if resolved_by_me(thread) else "fixed"}
     return {"outcome": "unaddressed" if pr_state in ("MERGED", "CLOSED") else "open"}
 
 
@@ -234,7 +272,8 @@ def outcomes(repo, number):
         "number": number, "state": state,
         # Past 100 threads the list is cut: say so rather than report the rest as missing.
         "threads_truncated": threads["totalCount"] > len(threads["nodes"]),
-        "comments": [{"url": t["comments"]["nodes"][0]["url"], **thread_outcome(t, author, state)} for t in mine],
+        "comments": [{"url": t["comments"]["nodes"][0]["url"], "resolved_by_me": resolved_by_me(t),
+                      **thread_outcome(t, author, state)} for t in mine],
     }
 
 
@@ -269,7 +308,7 @@ def load_lessons():
 
 
 THREADS_QUERY = """query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
-pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{
+pullRequest(number:$number){reviewThreads(first:100){totalCount nodes{isResolved comments(first:1){nodes{
 author{login} path line body url}}}}}}}"""
 
 
@@ -284,9 +323,9 @@ def other_reviewers(number, view, repo):
     owner, name = repo.split("/")
     data = gh_json("api", "graphql", "-f", f"query={THREADS_QUERY}", "-F", f"owner={owner}",
                    "-F", f"name={name}", "-F", f"number={number}")
-    threads = data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    threads = data["data"]["repository"]["pullRequest"]["reviewThreads"]
     unresolved = []
-    for t in threads:
+    for t in threads["nodes"]:
         first = (t["comments"]["nodes"] or [None])[0]
         if t["isResolved"] or not first or (first.get("author") or {}).get("login") == ME:
             continue
@@ -297,6 +336,8 @@ def other_reviewers(number, view, repo):
         "changes_requested_by": sorted(k for k, v in latest_state.items() if v == "CHANGES_REQUESTED"),
         "approved_by": sorted(k for k, v in latest_state.items() if v == "APPROVED"),
         "unresolved_threads": unresolved,
+        # Past 100 threads the list is cut: the wizard says so rather than show a short list as complete.
+        "threads_truncated": threads["totalCount"] > len(threads["nodes"]),
     }
 
 
@@ -450,6 +491,9 @@ def prepare(pr, repo, lessons, adrs):
     number = pr["number"]
     view = gh_json("pr", "view", str(number), "--json", "reviews,comments,commits,body,closingIssuesReferences,statusCheckRollup,headRefOid")
     action, reason = triage(pr, view)
+    if (action == "skip" and reason == NOTHING_NEW and not my_last_reviewed_commit(view)
+            and force_pushed_after(repo, number, my_last_activity(view))):
+        action, reason = "re-review", "force-pushed since my last comment"
     entry = {"number": number, "title": pr["title"], "url": pr["url"], "author": pr["author"]["login"],
              "action": action, "reason": reason}
     if action == "skip":
@@ -471,7 +515,7 @@ def prepare(pr, repo, lessons, adrs):
         # The files endpoint stops at 3,000; past that, services and code facts miss paths.
         "files_truncated": len(files) < (pr.get("changedFiles") or 0),
         "linked_issues": [{"number": i["number"], "title": i["title"]} for i in issues],
-        "head_ref": f"refs/patrol/{number}",
+        "head_ref": f"{HEAD_REFS}/{number}",
         "last_reviewed_commit": my_last_reviewed_commit(view) if action == "re-review" else None,
         "other_reviewers": other_reviewers(number, view, repo),
         "checks": check_status(view.get("statusCheckRollup")),
@@ -484,9 +528,188 @@ def prepare(pr, repo, lessons, adrs):
             pr_with_body = {**pr, "body": view.get("body")}
             entry["jev"] = jev_prepass(pr_with_body, diff, files, reqs, earlier, lessons, adrs)
         except Exception as error:  # a failed pre-pass means a full review, never a skipped one
-            entry["jev_error"] = type(error).__name__
+            entry["jev_error"] = jev_failure(error)
     entry["risk"] = final_risk(entry)
     return entry
+
+
+def jev_failure(error):
+    """Why the Jev pre-pass failed, with the HTTP status and the service's own message. A 402 (no credits) or a
+    401 (bad key) fails every PR until someone acts, and the bare error type ("HTTPError") hid that for days."""
+    if isinstance(error, urllib.error.HTTPError):
+        try:
+            detail = json.loads(error.read() or b"{}").get("detail")
+            message = detail.get("message") if isinstance(detail, dict) else detail
+        except (ValueError, AttributeError, OSError, http.client.HTTPException):  # no usable body
+            message = None
+        return f"HTTP {error.code}: {str(message or error.reason)[:200]}"
+    if isinstance(error, subprocess.CalledProcessError):
+        return failure_reason(error).replace("prep failed: ", "")
+    return f"{type(error).__name__}: {error}"[:200]
+
+
+def jev_summary(to_review):
+    """One line's worth for the whole run: is Jev off, fine, or failing, and why (each distinct error once)."""
+    if not os.environ.get("TYPESAFE_API_KEY"):
+        return {"enabled": False, "failed": 0, "errors": {}}
+    errors = {}
+    for e in to_review:
+        if e.get("jev_error"):
+            errors[e["jev_error"]] = errors.get(e["jev_error"], 0) + 1
+    return {"enabled": True, "failed": sum(errors.values()), "errors": errors}
+
+
+def hunk_lines(patch):
+    """New-side line numbers a review comment may anchor to in one file's patch: every added or context line
+    inside a hunk."""
+    lines, current = set(), None
+    # Not splitlines(): it also splits on a form feed or U+2028 inside a line, and every later number is off.
+    for row in (patch or "").removesuffix("\n").split("\n"):
+        header = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", row)
+        if header:
+            current = int(header.group(1))
+        elif current is not None and not row.startswith(("-", "\\")):
+            lines.add(current)
+            current += 1
+    return lines
+
+
+def check_anchors(anchors, patches, head_moved):
+    """Each `path:line` against the PR's patches ({path: patch or None}). `ok` is True (GitHub accepts it), False
+    (it will be refused: `nearest` is the closest line of that file that is accepted, None when the file is not in
+    the PR) or None (cannot tell: the head moved since prep, or GitHub sent no patch for a large or binary file)."""
+    results = []
+    for anchor in anchors:
+        path, _, line = anchor.rpartition(":")
+        line = int(line)
+        if head_moved:
+            results.append({"where": anchor, "ok": None, "reason": "head moved since prep"})
+        elif path not in patches:
+            results.append({"where": anchor, "ok": False, "reason": "file is not in the PR", "nearest": None})
+        elif patches[path] is None:
+            results.append({"where": anchor, "ok": None, "reason": "no patch from GitHub (large or binary file)"})
+        else:
+            valid = hunk_lines(patches[path])
+            if line in valid:
+                results.append({"where": anchor, "ok": True})
+            else:
+                results.append({"where": anchor, "ok": False, "reason": "line is outside the diff hunks",
+                                "nearest": min(valid, key=lambda v: (abs(v - line), v)) if valid else None})
+    return results
+
+
+def check_lines(repo, number, reviewed_sha, anchors):
+    """`--check-lines`: never raises, so a gh failure reads as "cannot tell" for every anchor, not as a pass."""
+    try:
+        head = gh_json("pr", "view", str(number), "--json", "headRefOid")["headRefOid"]
+        pages = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files")
+        # A pure rename has no patch either, but there it means no commentable line, not "too large to show".
+        patches = {f["filename"]: f.get("patch") or ("" if f.get("changes") == 0 else None) for page in pages for f in page}
+    except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError, TypeError) as error:
+        reason = failure_reason(error).replace("prep failed: ", "")
+        return {"number": number, "error": reason,
+                "results": [{"where": a, "ok": None, "reason": reason} for a in anchors]}
+    return {"number": number, "results": check_anchors(anchors, patches, head != reviewed_sha)}
+
+
+def note_field(line, name):
+    found = re.search(rf"\[{name}:: ?([^\]]*)\]", line)
+    return found.group(1).strip() if found else None
+
+
+def set_note_field(line, name, value):
+    if note_field(line, name) is None:
+        return f"{line.rstrip()} [{name}:: {value}]"
+    return re.sub(rf"\[{name}:: ?[^\]]*\]", f"[{name}:: {value}]", line, count=1)
+
+
+def discussion_id(url):
+    found = re.search(r"#discussion_r(\d+)", url or "")
+    return found.group(1) if found else None
+
+
+def unsettled_posted(line):
+    return ("[call::" in line and note_field(line, "settled") is None
+            and note_field(line, "call") in ("posted", "edited"))
+
+
+def settle_note(text, pr, today):
+    """One review note against its PR's `outcomes()` result. Returns (new text, written, replied).
+    - A posted inline concern takes its thread's outcome: `fixed` (and its box is ticked) except over `moot`, which
+      a re-review judged from the code while the thread only reads as outdated; `dropped` or
+      `unaddressed` only over `open`, so an outcome a re-review or I wrote by hand is not downgraded.
+    - `replied` over `open` is not written: only the reply's text tells done from disputed, so the line is handed
+      back in `replied` for the session to read, and left unsettled so a run cut short asks again.
+    - Once the PR merged or closed, every other concern line gets `settled`, conversation comments included (they
+      have no thread, so their outcome stays as it is), and later runs stop asking. An inline concern whose thread
+      is missing from a cut thread list is left for the next run."""
+    by_id = {discussion_id(c["url"]): c for c in pr["comments"]}
+    closed = pr["state"] in ("MERGED", "CLOSED")
+    written, replied, out = [], [], []
+    for line in text.split("\n"):
+        if "[call::" not in line or note_field(line, "settled") is not None:
+            out.append(line)
+            continue
+        concern = re.sub(r"\s*\[\w+::.*$", "", line).lstrip("-[ x]").strip()[:120]
+        thread_id = discussion_id(note_field(line, "url")) if unsettled_posted(line) else None
+        comment = by_id.get(thread_id) if thread_id else None
+        current = note_field(line, "outcome") or "open"
+        if comment:
+            new = comment["outcome"]
+            if new == "replied" and current == "open":
+                replied.append({"url": comment["url"], "concern": concern, "state": pr["state"],
+                                "resolved_by_me": comment.get("resolved_by_me", False),
+                                "author_last_reply": comment.get("author_last_reply", "")})
+                out.append(line)
+                continue
+            if (new == "fixed" and current not in ("fixed", "moot")) or (new in ("dropped", "unaddressed") and current == "open"):
+                line = set_note_field(line, "outcome", new)
+                if new == "fixed":
+                    line = re.sub(r"^(\s*- )\[ \]", r"\1[x]", line)
+                written.append({"concern": concern, "outcome": new})
+        if closed and not (thread_id and not comment and pr.get("threads_truncated")):
+            line = set_note_field(line, "settled", today)
+        out.append(line)
+    return "\n".join(out), written, replied
+
+
+def note_frontmatter(text):
+    found = re.match(r"---\n(.*?)\n---", text, re.S)
+    return dict(re.findall(r"^(\w+):[ \t]*(.*?)[ \t]*$", found.group(1), re.M)) if found else {}
+
+
+def settle(repo, repo_names):
+    """`--settle` (7f): for every review note of this repo with an unsettled posted concern, read the PR's thread
+    outcomes and write them into the note. A PR whose read fails is listed in `errors` and its notes are untouched."""
+    notes = {}
+    for path in sorted(REVIEWS_DIR.glob("*.md")):
+        text = path.read_text()
+        meta = note_frontmatter(text)
+        number = meta.get("pr", "")
+        if (meta.get("type") == "review" and number.isdigit() and meta.get("repo", "").split("/")[-1] in repo_names
+                and any(unsettled_posted(line) for line in text.split("\n"))):
+            notes.setdefault(int(number), []).append(path)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = dict(zip(notes, pool.map(lambda n: outcomes(repo, n), notes)))
+    report = {"repo": repo, "prs_checked": len(notes), "written": [], "replied": [], "settled": [], "errors": [],
+              "threads_truncated": []}
+    today = time.strftime("%Y-%m-%d")
+    for number, pr in results.items():
+        if pr.get("error"):
+            report["errors"].append({"pr": number, "error": pr["error"]})
+            continue
+        if pr.get("threads_truncated"):
+            report["threads_truncated"].append(number)
+        for path in notes[number]:
+            text = path.read_text()
+            new_text, written, replied = settle_note(text, pr, today)
+            if new_text != text:
+                path.write_text(new_text)
+            report["written"] += [{"pr": number, "note": path.name, **w} for w in written]
+            report["replied"] += [{"pr": number, "note": str(path), **r} for r in replied]
+        if pr["state"] in ("MERGED", "CLOSED"):
+            report["settled"].append(number)
+    return report
 
 
 def failure_reason(error):
@@ -553,10 +776,38 @@ def main():
         repo = gh_json("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
         print(json.dumps(outcomes(repo, int(sys.argv[2]))))
         return 0
+    if sys.argv[1:2] == ["--settle"]:
+        if len(sys.argv) != 2:
+            sys.exit("usage: patrol_prep.py --settle")
+        repo = gh_json("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
+        print(json.dumps(settle(repo, {repo.split("/")[-1], Path.cwd().name}), indent=2, ensure_ascii=False))
+        return 0
+    if sys.argv[1:2] == ["--check-lines"]:
+        anchors = sys.argv[4:]
+        if (len(sys.argv) < 5 or not re.fullmatch(r"[0-9]+", sys.argv[2]) or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[3])
+                or not all(re.fullmatch(r".+:[0-9]+", a) for a in anchors)):
+            sys.exit("usage: patrol_prep.py --check-lines <pr-number> <reviewed-commit-sha> <path:line>...")
+        repo = gh_json("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
+        print(json.dumps(check_lines(repo, int(sys.argv[2]), sys.argv[3], anchors)))
+        return 0
+    only = None
+    if sys.argv[1:2] == ["--only"]:
+        if sys.argv[3:] not in ([], ["--unattended"]) or not re.fullmatch(r"[0-9]+", "".join(sys.argv[2:3])):
+            sys.exit("usage: patrol_prep.py --only <pr-number> [--unattended]")
+        only = int(sys.argv[2])
+        if sys.argv[3:]:
+            global HEAD_REFS
+            HEAD_REFS = "refs/patrol-draft"
+    elif len(sys.argv) > 1:
+        sys.exit(f"unknown argument {sys.argv[1]}")
     started = time.monotonic()
     repo = gh_json("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
     prs = gh_json("pr", "list", "--state", "open", "--limit", "1000",
                   "--json", "number,title,author,url,isDraft,additions,deletions,changedFiles")
+    if only is not None:
+        prs = [pr for pr in prs if pr["number"] == only]
+        if not prs:
+            sys.exit(f"{repo}#{only} is not an open PR")
     filtered, candidates = [], []
     for pr in prs:
         login = pr["author"]["login"]
@@ -585,6 +836,7 @@ def main():
         "skipped": [{k: e[k] for k in ("number", "title", "reason")} for e in entries if e["action"] == "skip"],
         "failed": [{k: e[k] for k in ("number", "title", "url", "reason")} for e in entries if e["action"] == "failed"],
         "to_review": to_review,
+        "jev": jev_summary(to_review),
         "lessons_checked": len(lessons),
         "adrs_checked": len(adrs),
         "seconds": round(time.monotonic() - started, 1),

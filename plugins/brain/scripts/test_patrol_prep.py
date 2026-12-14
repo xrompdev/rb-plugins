@@ -175,4 +175,107 @@ assert outcome(thread()) == "open"
 assert outcome(thread(), state="CLOSED") == "unaddressed"
 # More replies than fetched: not judged on part of the thread.
 assert outcome(thread(replies=[("dev", "x")], total=150)) == "open"
+# I resolved my thread after the author pushed back: still `replied`, and marked as let go.
+answered = {**thread(replies=[("dev", "intended")]), "isResolved": True, "resolvedBy": {"login": "xrompdev"}}
+assert outcome(answered) == "replied" and patrol_prep.resolved_by_me(answered)
+assert not patrol_prep.resolved_by_me({**answered, "resolvedBy": {"login": "dev"}})
+assert not patrol_prep.resolved_by_me({**answered, "resolvedBy": None}) and not patrol_prep.resolved_by_me(thread())
+import http.client  # noqa: E402
+import io  # noqa: E402
+import urllib.error  # noqa: E402
+
+from patrol_prep import check_anchors, hunk_lines, jev_failure, note_frontmatter, settle_note  # noqa: E402
+
+
+def http_error(code, body):
+    return urllib.error.HTTPError("https://api", code, "Payment Required", {}, io.BytesIO(body))
+
+
+# A Jev failure names the status and the service's message, whatever shape the body has.
+assert jev_failure(http_error(402, b'{"detail":{"error_type":"billing_error","message":"no credits"}}')) == "HTTP 402: no credits"
+assert jev_failure(http_error(401, b'{"detail":"bad key"}')) == "HTTP 401: bad key"
+for body in (b"<html>", b"", b"[1]", b'{"detail":null}'):
+    assert jev_failure(http_error(402, body)) == "HTTP 402: Payment Required", body
+class CutOff:
+    def read(self, *_):
+        raise http.client.IncompleteRead(b'')
+
+    def close(self):
+        pass
+
+
+assert jev_failure(urllib.error.HTTPError('u', 503, 'Down', {}, CutOff())) == 'HTTP 503: Down'
+assert jev_failure(TimeoutError("timed out")) == "TimeoutError: timed out"
+
+# I commented without a review, then the author force-pushed: only the timeline shows it.
+patrol_prep.gh = lambda *_: "2026-11-18T09:00:00Z\n2026-11-18T11:00:00Z\n"
+assert patrol_prep.force_pushed_after("o/r", 1, "2026-11-18T10:05:00Z")
+assert not patrol_prep.force_pushed_after("o/r", 1, "2026-11-18T11:00:00Z")
+patrol_prep.gh = lambda *_: ""
+assert not patrol_prep.force_pushed_after("o/r", 1, "2026-11-18T10:05:00Z")
+
+PATCH = "@@ -1,3 +1,4 @@\n ctx\n-old\n+new\n+added\n ctx\n\\ No newline at end of file\n@@ -20 +30,2 @@ def f():\n+x\n+y"
+assert hunk_lines(PATCH) == {1, 2, 3, 4, 30, 31}, hunk_lines(PATCH)
+assert hunk_lines(None) == set()
+assert hunk_lines('@@ -1 +1,2 @@\n+a\x0cb\u2028c\n+d\n') == {1, 2}  # only a newline ends a line
+checked = check_anchors(["a.ts:3", "a.ts:5", "a.ts:28", "dir/b:c.ts:1", "big.bin:9", "gone.ts:1"],
+                        {"a.ts": PATCH, "dir/b:c.ts": "@@ -0,0 +1 @@\n+x", "big.bin": None}, head_moved=False)
+assert [c["ok"] for c in checked] == [True, False, False, True, None, False], checked
+# Exactly one past a hunk's last line is refused; the nearest accepted line is offered (the lower one on a tie).
+assert (checked[1]["nearest"], checked[2]["nearest"], checked[5]["nearest"]) == (4, 30, None), checked
+assert check_anchors(["a.ts:17"], {"a.ts": "@@ -1 +10 @@\n+x\n@@ -20 +24 @@\n+y"}, False)[0]["nearest"] == 10
+assert [c["ok"] for c in check_anchors(["a.ts:3"], {"a.ts": PATCH}, head_moved=True)] == [None]
+
+U = "https://github.com/o/r/pull/7#discussion_r"
+NOTE = "\n".join([
+    "---", "type: review", "pr: 7", "repo: o/r", "---", "## Review",
+    f"- [ ] Blocking: lost write a.ts:3 [rule:: 5c Failure and retry] [call:: posted] [url:: {U}1] [outcome:: open]",
+    f"- [ ] Nit: cast b.ts:9 [call:: posted] [url:: {U}2] [outcome:: open]",
+    f"- [ ] Nit: mine c.ts:1 [call:: edited] [url:: {U}3] [outcome:: disputed]",
+    "- [ ] Nit: gate [call:: posted] [url:: https://github.com/o/r/pull/7#issuecomment-9] [outcome:: open]",
+    "- [ ] Nit: dropped draft [call:: ignored] [url:: none] [outcome:: open]",
+    f"- [ ] Nit: cut off d.ts:2 [call:: posted] [url:: {U}5]",
+    f"- [x] Nit: old e.ts:1 [call:: posted] [url:: {U}6] [outcome:: fixed] [settled:: 2026-11-01]",
+])
+assert note_frontmatter(NOTE) == {"type": "review", "pr": "7", "repo": "o/r"}
+assert note_frontmatter("no frontmatter") == {}
+threads = [{"url": U + "1", "outcome": "fixed"}, {"url": U + "2", "outcome": "replied", "author_last_reply": "intended"},
+           {"url": U + "3", "outcome": "unaddressed"}, {"url": U + "6", "outcome": "unaddressed"}]
+# Open PR: the fixed thread is written and ticked, the reply is handed back, nothing is settled.
+text, written, replied = settle_note(NOTE, {"state": "OPEN", "comments": threads}, "2026-12-12")
+lines = text.split("\n")
+assert lines[6].startswith("- [x] Blocking") and "[outcome:: fixed]" in lines[6], lines[6]
+assert written == [{"concern": "Blocking: lost write a.ts:3", "outcome": "fixed"}], written
+assert [(r["concern"], r["author_last_reply"]) for r in replied] == [("Nit: cast b.ts:9", "intended")], replied
+assert lines[7:] == NOTE.split("\n")[7:] and "settled" not in "".join(lines[:12])
+# Merged: every line is settled except the reply still to be read; an outcome already judged is not downgraded,
+# a conversation comment keeps its outcome, and a line with no outcome field is read as open.
+text, written, replied = settle_note(NOTE, {"state": "MERGED", "comments": threads}, "2026-12-12")
+lines = text.split("\n")
+assert "[settled:: 2026-12-12]" in lines[6] and "settled" not in lines[7] and len(replied) == 1
+assert "[outcome:: disputed] [settled:: 2026-12-12]" in lines[8], lines[8]
+assert lines[9].endswith("[outcome:: open] [settled:: 2026-12-12]") and lines[10].endswith("[settled:: 2026-12-12]")
+assert lines[11].endswith(f"[url:: {U}5] [settled:: 2026-12-12]") and lines[12] == NOTE.split("\n")[12]
+# A cut thread list: the inline concern whose thread was not fetched waits for the next run.
+text, _, _ = settle_note(NOTE, {"state": "MERGED", "comments": threads, "threads_truncated": True}, "2026-12-12")
+assert "settled" not in text.split("\n")[11] and "settled" in text.split("\n")[9]
+# What each thread outcome may overwrite, one line at a time.
+for new, current, expected in (("fixed", "open", "fixed"), ("fixed", "disputed", "fixed"), ("fixed", "moot", "moot"),
+                               ("dropped", "open", "dropped"), ("dropped", "disputed", "disputed"),
+                               ("unaddressed", "open", "unaddressed"), ("unaddressed", "fixed", "fixed"),
+                               ("replied", "disputed", "disputed")):
+    line = f"- [ ] Nit: x a.ts:1 [call:: posted] [url:: {U}1] [outcome:: {current}]"
+    text, _, replied = settle_note(line, {"state": "OPEN", "comments": [{"url": U + "1", "outcome": new}]}, "2026-12-12")
+    assert f"[outcome:: {expected}]" in text and not replied, (new, current, text)
+# Running it again changes nothing.
+# The reviewed SHA is an argument: refs/patrol/<n> can be moved by another patrol, and then the gate and the anchor
+# check would compare the new head with itself.
+patrol_prep.gh_json = lambda *a: ({"headRefOid": "b" * 40} if a[0] == "pr" else
+                                  [[{"filename": "a.ts", "patch": "@@ -0,0 +1 @@\n+x"},
+                                    {"filename": "moved.ts", "changes": 0}, {"filename": "big.bin", "changes": 9}]])
+where = ["a.ts:1", "moved.ts:1", "big.bin:1"]
+assert [r["ok"] for r in patrol_prep.check_lines("o/r", 1, "b" * 40, where)["results"]] == [True, False, None]
+assert [r["ok"] for r in patrol_prep.check_lines("o/r", 1, "a" * 40, where)["results"]] == [None, None, None]
+once = settle_note(NOTE, {"state": "MERGED", "comments": threads}, "2026-12-12")[0]
+assert settle_note(once, {"state": "MERGED", "comments": threads}, "2026-12-13")[0] == once
 print("ok")
